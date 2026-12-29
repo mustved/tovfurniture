@@ -30,19 +30,16 @@ def Requests(url):
     # print(response.status_code)
     return response
 
-# response = requests.get('https://tovfurniture.com/products/moon-twin-bed',impersonate="chrome", params=params, headers=headers)
-
-# with open("main_html.html","wb") as f:
-#     f.write(response.content)
 
 def clean_text(texts: list[str], sep: str = " ") -> str:
     """Join text fragments and normalize whitespace."""
     return re.sub(r"\s+", " ", sep.join(texts)).strip()
 
 
-def extract_json_by_type(selector, schema_type) -> dict:
-    """Find and return the first application/ld+json block matching @type == schema_type."""
+def extract_all_json_by_type(selector, schema_type) -> list[dict]:
+    """Find and return all application/ld+json blocks matching @type == schema_type."""
     scripts = selector.xpath('//script[@type="application/ld+json"]/text()').getall()
+    results = []
 
     for script in scripts:
         try:
@@ -51,32 +48,45 @@ def extract_json_by_type(selector, schema_type) -> dict:
             continue
 
         if isinstance(data, dict) and data.get("@type") == schema_type:
-            return data
+            results.append(data)
 
-    return None
+    return results
+
+
+def extract_json_by_type(selector, schema_type) -> dict:
+    """Find and return the first application/ld+json block matching @type == schema_type."""
+    matches = extract_all_json_by_type(selector, schema_type)
+    return matches[0] if matches else None
 
 def main() -> dict:
     try:
-        res=Requests('https://tovfurniture.com/products/moon-twin-bed?variant=53188002611487')
+        # res=Requests('https://tovfurniture.com/products/moon-twin-bed?variant=53188002611487')
+        res=Requests('https://tovfurniture.com/products/benito-concrete-indoor-outdoor-coffee-table?variant=53046417850655')
         assert res.status_code == 200,"response is not 200 !!"
         # with open("main_html.html", "r", encoding="utf-8") as f:
         #     res = f.read()
 
         selector = Selector(text=res.text)
-        product_json = extract_json_by_type(selector, "Product") or {}
+        product_jsons = extract_all_json_by_type(selector, "Product")
+        product_json = {}
+        for pj in product_jsons:
+            product_json.update(pj)
         aggregate_rating = product_json.get("aggregateRating") or {}
 
         product_group_json = extract_json_by_type(selector, "ProductGroup") or {}
+        raw_variants = product_group_json.get("hasVariant") or ([product_json] if product_json else [])
         variants = []
-        for variant in product_group_json.get("hasVariant") or []:
+        for variant in raw_variants:
             offers = variant.get("offers") or {}
             color = variant.get("color") or ""
             variant_name = (variant.get("name") or "").removesuffix(f" - {color}").strip() if color else variant.get("name")
+            availability = offers.get("availability") or ""
             variants.append({
                 "name": variant_name,
                 "price": offers.get("price"),
                 "currency": offers.get("priceCurrency"),
                 "available": offers.get("availability"),
+                "is_available": "instock" in availability.lower(),
                 "gtin": variant.get("gtin"),
                 "sku": variant.get("sku"),
                 "color": color or None,
@@ -117,11 +127,28 @@ def main() -> dict:
             for li in selector.xpath('//*[contains(@class, "pdp-block--care")]//li')
         ]
 
-        dimension_and_weight = [
-            clean_text(el.xpath(".//text()").getall())
-            for el in selector.xpath('//*[contains(@class, "pdp-block--dimension_and_weight")]//*[self::h2 or self::p or self::li]')
-        ]
-        dimension_and_weight = [d for d in dimension_and_weight if d]
+        dim_block = selector.xpath('//*[contains(@class, "pdp-block--dimension_and_weight")]')
+        dimension_and_weight = []
+        for group in dim_block.xpath('.//*[contains(@class, "dimension-group")]'):
+            title = clean_text(group.xpath('./strong//text()').getall())
+            items = [
+                clean_text(m.xpath('.//text()').getall())
+                for m in group.xpath('./*[contains(@class, "measurement-wrapper")]')
+            ]
+            items = [i for i in items if i]
+            if title or items:
+                dimension_and_weight.append({"title": title, "items": items})
+
+        for section in dim_block.xpath('.//*[contains(@class, "inner_mf3")][h2]'):
+            title = clean_text(section.xpath('./h2//text()').getall())
+            items = []
+            for p_html in section.xpath('./p').getall():
+                for part in re.split(r"<br\s*/?>", p_html, flags=re.IGNORECASE):
+                    line = clean_text(Selector(text=part).xpath('//text()').getall())
+                    if line:
+                        items.append(line)
+            if title or items:
+                dimension_and_weight.append({"title": title, "items": items})
 
         details_block = selector.xpath('//*[contains(@class, "pdp-block--details")]')
         details = {}
@@ -143,12 +170,64 @@ def main() -> dict:
                 clean_text(li.xpath(".//text()").getall(), sep="")
                 for li in why_love_it_block.xpath('.//*[contains(@class, "why-love-it-combined__item")]')
             ],
+            "description": clean_text(why_love_it_block.xpath('.//*[contains(@class, "why-love-it-combined__desc")]//text()').getall()) or None,
         }
 
+        price_block = selector.xpath('//*[starts-with(@id, "ProductInfo-")]//*[contains(@class, "pdp-block--price_rating")]')
+        compare_price_raw = clean_text(
+            price_block.xpath('.//*[contains(@class, "price__sale")]//s[contains(@class, "price-item--regular")]//text()').getall()
+        )
+        regular_price_raw = clean_text(
+            price_block.xpath('.//*[contains(@class, "price__regular")]//*[contains(@class, "price-item--regular")]//text()').getall()
+        )
+        selling_price_raw = clean_text(
+            price_block.xpath('.//*[contains(@class, "price__sale")]//*[contains(@class, "price-item--sale")]//text()').getall()
+        )
+        compare_val = re.sub(r"[^\d.]", "", compare_price_raw)
+        regular_val = re.sub(r"[^\d.]", "", regular_price_raw)
+        selling_val = re.sub(r"[^\d.]", "", selling_price_raw)
+
+        raw_price = compare_val if (compare_val and float(compare_val) > 0) else (regular_val or None)
+        currency_symbol = re.sub(r"[\d.,\s]", "", selling_price_raw or regular_price_raw or compare_price_raw) or None
+        currency_code = (product_json.get("offers") or {}).get("priceCurrency")
+        price_info = {
+            "raw_price": raw_price,
+            "selling_price": selling_val or None,
+            "currency_type": currency_code or currency_symbol,
+            "currency_symbol": currency_symbol,
+        }
+
+        product_offers = product_json.get("offers") or {}
+        if isinstance(product_offers, list):
+            product_offers = product_offers[0] if product_offers else {}
+        product_availability = product_offers.get("availability") or ""
+        product_available = (
+            "instock" in product_availability.lower()
+            if product_availability
+            else any(v["is_available"] for v in variants)
+        )
+
+        rating_breakdown = {}
+        preloaded_match = re.search(
+            r'var\s+preloadedReviews\s*=\s*JSON\.parse\("((?:\\.|[^"\\])*)"\)',
+            res.text,
+        )
+        if preloaded_match:
+            try:
+                preloaded_json_str = json.loads(f'"{preloaded_match.group(1)}"')
+                preloaded_data = json.loads(preloaded_json_str)
+                raw_dist = (preloaded_data.get("bottomline") or {}).get("starDistribution") or {}
+                rating_breakdown = {str(star): raw_dist.get(str(star), 0) for star in range(5, 0, -1)}
+            except (json.JSONDecodeError, TypeError):
+                pass
+
         return {
-            "product_name": product_group_json.get("name"),
+            "product_name": product_group_json.get("name") or product_json.get("name"),
+            "available": product_available,
+            "price": price_info,
             "rating": aggregate_rating.get("ratingValue"),
             "review": aggregate_rating.get("reviewCount"),
+            "rating_breakdown": rating_breakdown,
             "description": product_json.get("description"),
             "images": images,
             "assurances": assurances,
