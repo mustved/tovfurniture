@@ -61,7 +61,8 @@ def extract_json_by_type(selector, schema_type) -> dict:
 def main() -> dict:
     try:
         # res=Requests('https://tovfurniture.com/products/moon-twin-bed?variant=53188002611487')
-        res=Requests('https://tovfurniture.com/products/benito-concrete-indoor-outdoor-coffee-table?variant=53046417850655')
+        # res=Requests('https://tovfurniture.com/products/benito-concrete-indoor-outdoor-coffee-table?variant=53046417850655')
+        res=Requests('https://tovfurniture.com/products/sierra-bed')
         assert res.status_code == 200,"response is not 200 !!"
         # with open("main_html.html", "r", encoding="utf-8") as f:
         #     res = f.read()
@@ -127,7 +128,10 @@ def main() -> dict:
             for li in selector.xpath('//*[contains(@class, "pdp-block--care")]//li')
         ]
 
-        dim_block = selector.xpath('//*[contains(@class, "pdp-block--dimension_and_weight")]')
+        dim_block = (
+            selector.xpath('//*[contains(@class, "pdp-block--dimension_and_weight")]')
+            or selector.xpath('//*[contains(@class, "pdp-dimension-and-weight-accordion")]')
+        )
         dimension_and_weight = []
         for group in dim_block.xpath('.//*[contains(@class, "dimension-group")]'):
             title = clean_text(group.xpath('./strong//text()').getall())
@@ -139,11 +143,17 @@ def main() -> dict:
             if title or items:
                 dimension_and_weight.append({"title": title, "items": items})
 
-        for section in dim_block.xpath('.//*[contains(@class, "inner_mf3")][h2]'):
-            title = clean_text(section.xpath('./h2//text()').getall())
+        for section in dim_block.xpath(
+            './/*[contains(@class, "inner_mf3") and not(contains(@class, "Product_dta"))]'
+            '[.//*[self::h2 or self::h3 or contains(@class, "pdp-spec-heading")]]'
+        ):
+            title = clean_text(
+                section.xpath('.//*[self::h2 or self::h3 or contains(@class, "pdp-spec-heading")]//text()').getall()
+            )
             items = []
-            for p_html in section.xpath('./p').getall():
-                for part in re.split(r"<br\s*/?>", p_html, flags=re.IGNORECASE):
+            content_nodes = section.xpath('.//*[contains(@class, "inner_mf3_texts")]') or section.xpath('.//p')
+            for node_html in content_nodes.getall():
+                for part in re.split(r"<br\s*/?>|</?(?:p|div|li)[^>]*>", node_html, flags=re.IGNORECASE):
                     line = clean_text(Selector(text=part).xpath('//text()').getall())
                     if line:
                         items.append(line)
